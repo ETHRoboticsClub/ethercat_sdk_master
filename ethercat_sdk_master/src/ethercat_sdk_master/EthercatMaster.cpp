@@ -21,64 +21,13 @@
  */
 
 #include "ethercat_sdk_master/EthercatMaster.hpp"
-#include <pthread.h>
-#include <cmath>
-#include <cstdint>
-#include <filesystem>
-#include <thread>
 #include "message_logger/message_logger.hpp"
-
-#define SLEEP_EARLY_STOP_NS (50000)  // less than 1e9 - 1!!
-#define BILLION (1000000000)
 
 namespace ecat_master {
 
 void EthercatMaster::loadEthercatMasterConfiguration(const EthercatMasterConfiguration& configuration) {
-  using namespace std::chrono_literals;
   devices_.clear();
   configuration_ = configuration;
-
-  timestepNs_ = floor(configuration.timeStep * 1e9);
-  if (configuration_.logErrorCounters) {
-    auto getFolderSize = [](const std::string& folderPath) -> uintmax_t {
-      std::uintmax_t totalSize = 0;
-
-      for (const auto& entry : std::filesystem::recursive_directory_iterator(folderPath)) {
-        if (std::filesystem::is_regular_file(entry)) {
-          totalSize += std::filesystem::file_size(entry);
-        }
-      }
-      return totalSize;
-    };
-    std::string logFolderName{std::string{std::getenv("HOME")} + "/.ethercat_master/" + configuration_.networkInterface};
-    if (!std::filesystem::exists(logFolderName)) {
-      if (std::filesystem::create_directories(logFolderName)) {
-        MELO_INFO_STREAM("[EthercatMaster::" << configuration_.networkInterface << "] Created logging dir: " << logFolderName);
-      }
-    }
-    auto folderSize = getFolderSize(logFolderName);
-    MELO_DEBUG_STREAM("[Ethercatmaster::" << configuration_.networkInterface << "] Log file in folder ~/.ethercat_master/"
-                                          << configuration_.networkInterface << ", Foldersize: " << folderSize)
-    if (folderSize > static_cast<uintmax_t>(500 * 10e6)) {
-      MELO_ERROR_STREAM("[Ethercatmaster::" << configuration_.networkInterface << "] Log file in folder ~/.ethercat_master/"
-                                            << configuration_.networkInterface
-                                            << " is larger than 500Mb. consider cleaning up! Foldersize: " << folderSize)
-    }
-
-    auto currentTime = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
-    std::stringstream ss;
-    ss << std::put_time(std::localtime(&currentTime), "%Y-%m-%d_%H:%M:%S");
-
-    std::string logFilename = logFolderName + "/" + ss.str() + ".log";
-
-    {
-      std::lock_guard busDiagStreamLock(logFileStreamMutex_);
-      busDiagnosisLogFile_ = std::fstream(logFilename, std::ios::out);
-      if (busDiagnosisLogFile_.is_open()) {
-        MELO_INFO_STREAM("[Ethercatmaster::" << configuration_.networkInterface << "] Writing to logfile: " << logFilename)
-      }
-    }
-  }
   createEthercatBus();
 }
 
@@ -121,46 +70,6 @@ bool EthercatMaster::startup(std::atomic<bool>& abortFlag) {
     }
   }
 
-  // write the header of the diagnosis log
-  if (configuration_.logErrorCounters) {
-    if (busDiagnosisLogFile_.is_open()) {
-      std::lock_guard busDiagStreamLock(logFileStreamMutex_);
-      busDiagnosisLogFile_ << "Time, " << configuration_.networkInterface << ", ";
-      for (size_t slaveCount = 0; slaveCount < devices_.size(); slaveCount++) {
-        for (size_t regCount = 0; regCount < static_cast<size_t>(soem_interface_rsl::REG::ERROR_COUNTERS::SIZE); regCount++) {
-          busDiagnosisLogFile_ << devices_[slaveCount]->getName();  // For every error register a column.
-          bool lastElement =
-              (slaveCount == devices_.size() - 1) && (regCount == static_cast<size_t>(soem_interface_rsl::REG::ERROR_COUNTERS::SIZE) - 1);
-          if (!lastElement) {
-            busDiagnosisLogFile_ << ", ";
-          }
-        }
-      }
-
-      logStartTime_ = std::chrono::system_clock::now();
-      auto currentTime = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
-      std::stringstream ss;
-      ss << std::put_time(std::localtime(&currentTime), "%Y-%m-%d_%H:%M:%S");
-
-      busDiagnosisLogFile_ << "\n" << ss.str();
-      busDiagnosisLogFile_ << ", ALStatusCode, ";  // DLStatus
-      for (size_t slaveCount = 0; slaveCount < devices_.size(); slaveCount++) {
-        for (size_t regCount = 0; regCount < static_cast<size_t>(soem_interface_rsl::REG::ERROR_COUNTERS::SIZE); regCount++) {
-          busDiagnosisLogFile_ << soem_interface_rsl::REG::ERROR_COUNTERS_LIST.Registers[regCount].name;
-          bool lastElement =
-              (slaveCount == devices_.size() - 1) && (regCount == static_cast<size_t>(soem_interface_rsl::REG::ERROR_COUNTERS::SIZE) - 1);
-          if (!lastElement) {
-            busDiagnosisLogFile_ << ", ";
-          }
-        }
-      }
-      busDiagnosisLogFile_ << std::endl;  // this flushes.
-      busDiagnosisLog_.errorCounters_.resize(devices_.size());
-    } else {
-      MELO_ERROR_STREAM("[EthercatMaster::" << bus_->getName() << "] Could not open/write log file.")
-    }
-  }
-
   if (!success) MELO_ERROR("[ethercat_sdk_master:EthercatMaster::startup] Startup not successful.");
   return success;
 }
@@ -176,8 +85,6 @@ bool EthercatMaster::activate() {
   bus_->setState(soem_interface_rsl::ETHERCAT_SM_STATE::OPERATIONAL);
   success &= bus_->waitForState(soem_interface_rsl::ETHERCAT_SM_STATE::OPERATIONAL, 0, 0);
 
-  // will only be used in case internal update timing functionality is used, otherwise no effect.
-  firstUpdate_ = true;
   return success;
 }
 
@@ -187,74 +94,10 @@ bool EthercatMaster::deactivate() {
   return bus_->setStateSkippingSilent(soem_interface_rsl::ETHERCAT_SM_STATE::SAFE_OP);
 }
 
-void EthercatMaster::update(UpdateMode updateMode) {
-  if (firstUpdate_) {
-    clock_gettime(CLOCK_MONOTONIC, &lastWakeup_);
-    sleepEnd_ = lastWakeup_;
-    firstUpdate_ = false;
-  }
-  // Measure exchange duration independently of the paced cycle.
-  timespec exchStart;
-  clock_gettime(CLOCK_MONOTONIC, &exchStart);
+void EthercatMaster::update() {
   bus_->updateWrite();
   bus_->updateRead();
-  timespec exchEnd;
-  clock_gettime(CLOCK_MONOTONIC, &exchEnd);
-  {
-    std::lock_guard<std::mutex> lock(timeStepMutex_);
-    pdoExchangeTimeNs_ = (exchEnd.tv_sec - exchStart.tv_sec) * 1000000000L +
-                         (exchEnd.tv_nsec - exchStart.tv_nsec);
-  }
-
-  if (configuration_.doBusDiagnosis && ++busDiagDecimationCount_ > 200) {
-    bus_->doBusMonitoring(configuration_.logErrorCounters);
-    busDiagDecimationCount_ = 0;
-  }
-  // create update heartbeat if in standalone mode
-  switch (updateMode) {
-    case UpdateMode::StandaloneEnforceRate:
-      createUpdateHeartbeat(true);
-      break;
-    case UpdateMode::StandaloneEnforceStep:
-      createUpdateHeartbeat(false);
-      break;
-    case UpdateMode::NonStandalone:
-      break;
-  }
 }
-
-void EthercatMaster::logBusDiagnosis() {
-  if (!bus_ || !configuration_.doBusDiagnosis || !configuration_.logErrorCounters) return;
-  bool diagUpdated = bus_->getBusDiagnosisLog(busDiagnosisLog_);
-  if (diagUpdated) {  // will only be fully after some runs, depends on number of slaves on the bus.
-    MELO_DEBUG_STREAM("[EcatMaster::" << bus_->getName() << "::Update] Writing log to file (or buffer)")
-    // write the error counter to the file:
-    auto currentTime = std::chrono::system_clock::now();
-    auto msSinceStart =
-        std::chrono::duration_cast<std::chrono::milliseconds>(currentTime.time_since_epoch() - logStartTime_.time_since_epoch());
-    std::chrono::seconds secondsSinceStart = std::chrono::duration_cast<std::chrono::seconds>(msSinceStart);
-    std::chrono::milliseconds millisecondsSinceStart =
-        std::chrono::duration_cast<std::chrono::milliseconds>(msSinceStart % std::chrono::seconds(1));
-    std::lock_guard busDiagStreamLock(logFileStreamMutex_);
-    busDiagnosisLogFile_ << secondsSinceStart.count() << "." << std::setw(3) << std::setfill('0') << millisecondsSinceStart.count()
-                         << ", ";
-    busDiagnosisLogFile_ << busDiagnosisLog_.ecatApplicationLayerStatus << ", ";
-    for (size_t slaveCount = 0; slaveCount < busDiagnosisLog_.errorCounters_.size(); slaveCount++) {
-      for (size_t errorRegCount = 0; errorRegCount < static_cast<size_t>(soem_interface_rsl::REG::ERROR_COUNTERS::SIZE);
-           errorRegCount++) {
-        busDiagnosisLogFile_ << busDiagnosisLog_.errorCounters_[slaveCount][errorRegCount].fullValue;
-        bool lastEntry = (slaveCount == busDiagnosisLog_.errorCounters_.size() - 1) &&
-                         (errorRegCount == static_cast<size_t>(soem_interface_rsl::REG::ERROR_COUNTERS::SIZE) - 1);
-        if (!lastEntry) {
-          busDiagnosisLogFile_ << ", ";
-        }
-      }
-    }
-    busDiagnosisLogFile_ << std::endl;  // flush after every loop.
-  }
-}
-
-long EthercatMaster::takePeakUpdateTimeNs() { return peakTimeStepNs_.exchange(0); }
 
 void EthercatMaster::shutdown() {
   if (bus_) {
@@ -279,11 +122,6 @@ void EthercatMaster::preShutdown(bool setIntoSafeOP) {
 EthercatMaster::~EthercatMaster() {
   // make sure that the bus is shutdown.
   shutdown();
-  std::lock_guard busDiagStreamLock(logFileStreamMutex_);
-  if (busDiagnosisLogFile_.is_open()) {
-    busDiagnosisLogFile_.flush();
-    busDiagnosisLogFile_.close();
-  }
 }
 
 bool EthercatMaster::deviceExists(const std::string& name) {
@@ -293,150 +131,6 @@ bool EthercatMaster::deviceExists(const std::string& name) {
     }
   }
   return false;
-}
-
-bool EthercatMaster::setRealtimePriority(int priority, int cpu_core) const {
-  bool success = true;
-  // Handle to our thread
-  pthread_t thread = pthread_self();
-  // First set the priority of the thread in the scheduler to the passed priority (99 is max)
-  sched_param param;
-  param.sched_priority = priority;
-  int errorFlag = pthread_setschedparam(thread, SCHED_FIFO, &param);
-  if (errorFlag != 0) {
-    MELO_ERROR_STREAM("[ethercat_sdk_master:EthercatMaster::setRealtimePriority]"
-                      << " Could not set thread priority. Check limits.conf or"
-                      << " execute as root");
-    success &= false;
-  }
-
-  // Allow attaching the thread to a certain cpu core
-  // Create an empty cpu set for the scheduler
-  cpu_set_t cpuset;
-  CPU_ZERO(&cpuset);
-  // Obtain amount of cpus
-  int number_of_cpus = sysconf(_SC_NPROCESSORS_ONLN);
-
-  // In case the user passed a core value > 0
-  if (cpu_core > 0) {
-    // check if the core is < than the number of available cpus
-    if (cpu_core >= number_of_cpus) {
-      MELO_ERROR_STREAM("[ethercat_sdk_master:EthercatMaster::setRealtimePriority]"
-                        << "Tried to attach thread to core: " << cpu_core << " even though we only have: " << number_of_cpus << " core!");
-      return false;
-    }
-    // Set the core
-    CPU_SET(cpu_core, &cpuset);
-    // Tell the scheduler our preferences
-    errorFlag = pthread_setaffinity_np(thread, sizeof(cpuset), &cpuset);
-    if (errorFlag != 0) {
-      MELO_ERROR_STREAM("[ethercat_sdk_master:EthercatMaster::setRealtimePriority]"
-                        << "Could not assign ethercat thread to single cpu core: " << errorFlag);
-      success &= false;
-    }
-  }
-  return success;
-}
-
-////////////////////////////
-// Timing functionalities //
-////////////////////////////
-
-// true if ts1 < ts2
-inline bool timespecSmallerThan(const timespec* ts1, const timespec* ts2) {
-  return (ts1->tv_sec < ts2->tv_sec || (ts1->tv_sec == ts2->tv_sec && ts1->tv_nsec < ts2->tv_nsec));
-}
-
-inline void highPrecisionSleep(timespec ts) {
-  const timespec deadline = ts;
-  if (ts.tv_nsec >= SLEEP_EARLY_STOP_NS) {
-    ts.tv_nsec -= SLEEP_EARLY_STOP_NS;
-  } else {
-    ts.tv_nsec += BILLION - SLEEP_EARLY_STOP_NS;
-    ts.tv_sec -= 1;
-  }
-  clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr);
-
-  // busy waiting for the remaining time
-  timespec now;
-  do {
-    clock_gettime(CLOCK_MONOTONIC, &now);
-  } while (timespecSmallerThan(&now, &deadline));
-}
-
-inline void addNsecsToTimespec(timespec* ts, long int ns) {
-  if (ts->tv_nsec < BILLION - (ns % BILLION)) {
-    ts->tv_nsec += ns % BILLION;
-    ts->tv_sec += ns / BILLION;
-  } else {
-    ts->tv_nsec += (ns % BILLION) - BILLION;
-    ts->tv_sec += ns / BILLION + 1;
-  }
-}
-
-inline long int getTimeDiffNs(timespec* t_end, timespec* t_start) {
-  return BILLION * (t_end->tv_sec - t_start->tv_sec) + t_end->tv_nsec - t_start->tv_nsec;
-}
-
-long EthercatMaster::getUpdateTimeNs() {
-  std::lock_guard<std::mutex> lock(timeStepMutex_);
-  return timeStepNsMeasured_;
-}
-
-long EthercatMaster::getPdoExchangeTimeNs() {
-  std::lock_guard<std::mutex> lock(timeStepMutex_);
-  return pdoExchangeTimeNs_;
-}
-
-void EthercatMaster::createUpdateHeartbeat(bool enforceRate) {
-  timespec now;
-  clock_gettime(CLOCK_MONOTONIC, &now);
-
-  if (enforceRate) {
-    // since we do sleep in absolute times keeping the rate constant is trivial:
-    // we simply increment the target sleep wakeup time by the timestep in every
-    // iteration.
-    addNsecsToTimespec(&sleepEnd_, timestepNs_);
-  } else {
-    // sleep until timeStepNs_ nanoseconds from last wakeup time
-    sleepEnd_ = lastWakeup_;
-    addNsecsToTimespec(&sleepEnd_, timestepNs_);
-  }
-
-  // we are late.
-  if (timespecSmallerThan(&sleepEnd_, &now)) {
-    rateTooLowCounter_++;
-    const long lateNs = getTimeDiffNs(&now, &sleepEnd_);
-    // prevent the creation of a too low update step
-    timespec earliestWakeup = lastWakeup_;
-    addNsecsToTimespec(&earliestWakeup, static_cast<long int>(configuration_.rateCompensationCoefficient * timestepNs_));
-    // we need to sleep a bit
-    if (timespecSmallerThan(&now, &earliestWakeup)) {
-      highPrecisionSleep(earliestWakeup);
-    }
-
-    // A sustained overrun means the loop runs below its rate; the per-cycle
-    // lateness says by how much. Throttled: this runs once per cycle.
-    if (rateTooLowCounter_ >= configuration_.updateRateTooLowWarnThreshold) {
-      MELO_WARN_THROTTLE_STREAM(rateTooLowLogPeriodSec_, "[ethercat_sdk_master:EthercatMaster::createUpdateHeartbeat]: update rate too low for "
-                                                             << rateTooLowCounter_ << " cycles, this cycle " << lateNs << " ns late (time step "
-                                                             << timestepNs_ << " ns)");
-    }
-
-  } else {
-    rateTooLowCounter_ = 0;
-    highPrecisionSleep(sleepEnd_);
-  }
-  timespec measurementTime;
-  clock_gettime(CLOCK_MONOTONIC, &measurementTime);
-  {
-    std::lock_guard<std::mutex> lock(timeStepMutex_);
-    timeStepNsMeasured_ = getTimeDiffNs(&measurementTime, &lastWakeup_);
-    long peak = peakTimeStepNs_.load();
-    while (peak < timeStepNsMeasured_ &&
-           !peakTimeStepNs_.compare_exchange_weak(peak, timeStepNsMeasured_)) {}
-  }
-  lastWakeup_ = measurementTime;
 }
 
 }  // namespace ecat_master
