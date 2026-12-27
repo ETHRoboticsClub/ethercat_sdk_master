@@ -48,17 +48,6 @@ struct EthercatMasterConfiguration{
   /// Communication update time step.
   double timeStep{0.0};
 
-  /*!
-   * Threshold before printing a warning about a lowered update rate.
-   * This has only an effect if the update is done in one of the standalone modes.
-   * - StandaloneEnforceRate update mode:
-   *   A warning is printed if update delays could not be compensated during
-   *   updateRateTooLowWarnThreshold update cycles.
-   * - StandaloneEnforceStep:
-   *   A warning is printed if updateRateTooLowWarnThreshold consecutive updates
-   *   took too long.
-   */
-
   /*!checks if the pdo size read from the slaves, matches the hardcoded one in the slave sdks.
    * if dynamic PDO mapping is used this check will fail and can therefore be disabled. e.g. Maxon
    */
@@ -69,24 +58,8 @@ struct EthercatMasterConfiguration{
    */
   unsigned int slaveDiscoverRetries{10};
 
-  unsigned int updateRateTooLowWarnThreshold{50};
-
   /*!
-   * Lower bound to the update step.
-   * Even if rate compensation is turned on, the update step will never be
-   * lower than rateCompensationCoefficient * timeStep
-   * TODO: needs to be tested further
-   */
-  double rateCompensationCoefficient{0.5};
-
-  /*!
-   * Bus diagnosis, reads the bus state, after a hardcoded amount of PDO update cycles, prints enhanced logs if the Bus is not in OPERATIONAL
-   */
-  bool doBusDiagnosis{false};
-
-
-  /*!
-   * does more bus diagnosis, reads out some error counters after a hardcoded amount of PDO cycles, and logs them to a file found in ~/.ethercat_master/network_interface_name/<datetime>.log
+   * Read the slaves' error counters in the bus monitoring.
    */
   bool logErrorCounters{false};
 

@@ -16,5 +16,4 @@ An example how this package can be found in the 'elmo_ethercat_sdk'
 
 - [ROS Melodic](https://wiki.ros.org/melodic)
 - catkin
-- yaml-cpp
 - gcc > 8.0 -->

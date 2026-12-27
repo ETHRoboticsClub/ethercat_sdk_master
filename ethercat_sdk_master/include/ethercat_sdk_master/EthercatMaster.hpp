@@ -24,14 +24,12 @@
 
 #include "ethercat_sdk_master/EthercatDevice.hpp"
 #include "ethercat_sdk_master/EthercatMasterConfiguration.hpp"
-#include "ethercat_sdk_master/UpdateMode.hpp"
 
 #include <soem_interface_rsl/EthercatBusBase.hpp>
 
-#include <chrono>
-#include <ctime>
-#include <fstream>
+#include <atomic>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace ecat_master {
@@ -41,7 +39,7 @@ namespace ecat_master {
  * Offers a simple API to:
  * - Attach devices of type EthercatDevice that shall be managed.
  * - Startup the EtherCAT communication and configure the attached devices
- * - Update the communication at a constant rate if desired
+ * - Update the communication
  * - Shutdown the communication
  */
 class EthercatMaster {
@@ -99,18 +97,9 @@ class EthercatMaster {
   /*!
    * Update the PDO communication.
    * Propagate the EtherCAT frame(s) through the network.
-   * This function needs to be called at a constant rate.
-   * There are three options:
-   *   1. use updateMode = UpdateMode::NonStandalone if the timing is handled externally.
-   *   2. use updateMode = UpdateMode::StandaloneEnforceRate if the call shall
-   *      create the necessary timeout such that the average update rate corresponds
-   *      to the configured timestep.
-   *   3. use updateMode == UpdateMode::StandaloneEnforceStep if the call shall
-   *      create the necessary timeout such that the update time step corresponds
-   *      to the configured time step.
-   * @param[in] updateMode select the update mode.
+   * The caller calls it at a constant rate and handles the timing.
    */
-  void update(UpdateMode updateMode);
+  void update();
 
   /*!
    * Shutdown the communication.
@@ -132,21 +121,6 @@ class EthercatMaster {
   void preShutdown(bool setIntoSafeOP = false);
 
   /*!
-   * Returns the update time in Ns. Thread safe.
-   *
-   */
-  long getUpdateTimeNs();
-  long takePeakUpdateTimeNs();
-  // Executor-side file logging; never call from the cyclic worker.
-  void logBusDiagnosis();
-
-  /*!
-   * Returns the duration in Ns of the last PDO exchange (updateWrite+updateRead)
-   * only, excluding the paced cycle sleep. Thread safe.
-   */
-  long getPdoExchangeTimeNs();
-
-  /*!
    * Returns a raw pointer to the bus_ object.
    */
   soem_interface_rsl::EthercatBusBase* getBusPtr() { return bus_.get(); }
@@ -165,77 +139,12 @@ class EthercatMaster {
    */
   EthercatMasterConfiguration getConfiguration();
 
-  /*!
-   * Set the priority of the calling thread.
-   * The following pthread parameters are set (man pthread_setschedparam):
-   * - SCHED_FIFO
-   * - Priority: priority (higher number means higher priority);
-   *   Check `chrt -m` to see the max number for your system.
-   *   Default: 90, works good
-   *   on most modern machines
-   * @warning This function needs to be called from within the thread executing
-   * the communication update. If handle threads externally then a call to this
-   * function can be omitted.
-   * @note This requires pthreads and will thus only work on POSIX compliant
-   * systems (e.g. linux)
-   * @note Check that the user owning this process has the capabilities to change
-   * scheduling parameters (/etc/security/limits.conf, man limits.conf)
-   * @param[in] priority Prioirity of the calling thread.
-   * Default: 99, Range on most systems: 1 - 99
-   * @param[in] cpu_core. Allows locking the thread to a certain cpu core to avoid the thread hopping
-   * from core to core. Default -1: Dont attach to any core. Has to be < than number of avaible cores
-   * @return True if successful
-   */
-  bool setRealtimePriority(int priority = 99, int cpu_core = -1) const;
-
-  /*!
-   * Resets the update rate scheduler (heartbeat reset).
-   * Call this RIGHT BEFORE restarting PDO communication after an
-   * interruption, i.e. right before the newly first call to update().
-   * The calling thread shall be the same running the update loop.
-   * @note Does not have to be called on the FIRST startup of the communication
-   * (if update() is not called outsied of the update loop before, which it
-   * shouldn't be anyway).
-   */
-  void resetUpdateScheduler() { firstUpdate_ = true; }
-
  protected:
   std::unique_ptr<soem_interface_rsl::EthercatBusBase> bus_{nullptr};
   std::vector<EthercatDevice::SharedPtr> devices_;
   EthercatMasterConfiguration configuration_{};
-  unsigned int rateTooLowCounter_{0};
-  static constexpr double rateTooLowLogPeriodSec_{1.0};
-
-  timespec sleepEnd_{0, 0};
-  timespec lastWakeup_{0, 0};
-  long int timestepNs_{0};
-
-  std::mutex timeStepMutex_;
-  std::atomic<long> peakTimeStepNs_{0};
-  long timeStepNsMeasured_{0};
-  long pdoExchangeTimeNs_{0};  // last updateWrite+updateRead duration (guarded by timeStepMutex_)
-
-  std::mutex logFileStreamMutex_{};  // only for creation destruction needed, used in different thread, therefore make sure buildup before
-                                     // ecat updadte thread is started.
-  size_t busDiagDecimationCount_{0};
-  std::fstream busDiagnosisLogFile_;
-  std::chrono::time_point<std::chrono::system_clock> logStartTime_;
-  soem_interface_rsl::BusDiagnosisLog busDiagnosisLog_{};
-
-  bool firstUpdate_{true};
 
  protected:
   bool deviceExists(const std::string& name);
-
-  /*!
-   * Let the update thread sleep such that the desired update rate is created.
-   * - If enforceRate is true:
-   *   Compensate for update cycles that took to long by sleeping for a shorter time period.
-   *   The average rate will correspond to the desired rate (if possible).
-   * - If enforceRate is false:
-   *   Do not compensate for update cycles that took too long.
-   *   Every timestep is kept as close to the desired value as possible.
-   */
-  void createUpdateHeartbeat(bool enforceRate);
 };
 }  // namespace ecat_master
